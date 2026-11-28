@@ -416,13 +416,13 @@ const FX_ORDER=['speed','pitch','reverb'];
 let S=Object.assign({
   eqOn:true,preset:'Normal',gains:Array(10).fill(0),custom:Array(10).fill(0),
   shuffle:false,repeat:0,sort:'added',last:null,
-  apiUrl:'http://localhost:3000',
+  apiUrl:'https://kd-proxy.onrender.com',
   fxVals:{speed:1,pitch:0,reverb:0.3},
   fxOn:{speed:true,pitch:true,reverb:true}
 },JSON.parse(localStorage.kdp||'{}'));
 S.fxVals=Object.assign({speed:1,pitch:0,reverb:0.3},S.fxVals);
 S.fxOn=Object.assign({speed:true,pitch:true,reverb:true},S.fxOn);
-if(!S.apiUrl)S.apiUrl='http://localhost:3000';
+if(!S.apiUrl)S.apiUrl='https://kd-proxy.onrender.com';
 const save=()=>localStorage.kdp=JSON.stringify(S);
 
 let L=[],byId={},cur=null,query='',url=null;
@@ -669,29 +669,51 @@ function renderYT(){
   el.innerHTML=ytList.map((s,i)=>`<div class="row${s.id===cur?' cur':''}" data-a="row" data-id="${s.id}" style="--i:${Math.min(i,12)}"><div class="art">${artHTML(s)}<div class="eqb"><i></i><i></i><i></i></div></div><div class="rt"><b>${esc(s.title)}</b><span>${esc(s.artist)}${s.dur?' · '+fmt(s.dur):''}</span></div></div>`).join('');
 }
 
+/* YouTube sunucu yardımcıları */
+const apiBase=()=>(S.apiUrl||'https://kd-proxy.onrender.com').replace(/\/$/,'');
+function ytStreamUrl(s){
+  const p=new URLSearchParams({id:s.ytId,t:s.title||'',a:s.artist||'',d:String(s.dur||0)});
+  return `${apiBase()}/api/stream?${p}`;
+}
+function prepareNextYT(id){
+  const i=ytList.findIndex(x=>x.id===id),n=ytList[i+1];
+  if(i<0||!n)return;
+  setTimeout(()=>{if(cur===id)fetch(ytStreamUrl(n).replace('/api/stream','/api/prepare')).catch(()=>{})},4000);
+}
+/* Render ücretsiz sunucu uyuyorsa açılışta uyandır */
+fetch(apiBase()+'/health').catch(()=>{});
+
 /* çalma */
 async function play(id){
   const s=byId[id];if(!s)return;
   initAudio();
   if(ctx.state==='suspended')ctx.resume();
+  A.pause();
   cur=id;
   if(url){URL.revokeObjectURL(url);url=null;}
-  if(s.isYT){
-    const base=(S.apiUrl||'http://localhost:3000').replace(/\/$/,'');
-    A.src=`${base}/api/stream?id=${encodeURIComponent(s.ytId)}`;
-  }else{
-    url=URL.createObjectURL(s.blob);
-    A.src=url;
-  }
-  applyFX();
   S.last=s.isYT?null:id;save();ui();
+
   if(s.isYT){
     basePeaks=pseudo(s);
     drawWaveFrame(performance.now());
-  }else{
-    peaks(s);
+    toast('Şarkı hazırlanıyor... (ilk çalmada 10-30 sn sürebilir)');
+    A.crossOrigin='anonymous';
+    A.src=ytStreamUrl(s);
+    A.load();
+    applyFX();
+    A.play().catch(err=>{
+      if(cur!==id||err?.name==='AbortError')return;
+      toast('Çalma başlatılamadı: tekrar dokun');
+    });
+    prepareNextYT(id);
+    return;
   }
-  A.play().catch(()=>toast(s.isYT?'Sunucuya bağlanılamadı (Ayarlardan adresi kontrol et)':'Oynatma başlatılamadı'));
+
+  url=URL.createObjectURL(s.blob);
+  A.src=url;
+  applyFX();
+  peaks(s);
+  A.play().catch(()=>toast('Oynatma başlatılamadı'));
 }
 function next(auto){
   const ids=getOrderedIds();
@@ -1055,6 +1077,17 @@ function ui(){
 A.onplay=()=>{ui();loop();startWaveLoop()};
 A.onpause=()=>{ui();drawWaveFrame(performance.now())};
 A.onended=()=>next(true);
+A.addEventListener('error',async()=>{
+  const s=byId[cur];if(!s?.isYT||!A.src.includes('/api/stream'))return;
+  let msg='Şarkı çalınamadı';
+  try{
+    const r=await fetch(ytStreamUrl(s).replace('/api/stream','/api/prepare'));
+    const j=await r.json();
+    if(j.ok){A.src=ytStreamUrl(s)+'&r='+Date.now();A.play().catch(()=>{});return;}
+    if(j.error)msg+=': '+j.error.slice(0,90);
+  }catch(e){msg='Sunucuya ulaşılamadı';}
+  if(byId[cur]===s)toast(msg);
+});
 A.onloadedmetadata=()=>{applyFX();prog()};
 A.ontimeupdate=()=>{if(!lp&&!seeking)prog()};
 if('mediaSession' in navigator){
@@ -1516,7 +1549,7 @@ const A_={
       <h3>Ayarlar</h3>
       <h4>${ic('globe')} YouTube Sunucu Adresi</h4>
       <div class="api-row">
-        <input class="api-in" id="apiUrlIn" type="url" value="${esc(S.apiUrl)}" placeholder="http://192.168.1.35:3000">
+        <input class="api-in" id="apiUrlIn" type="url" value="${esc(S.apiUrl)}" placeholder="https://kd-proxy.onrender.com">
         <button class="api-save" data-a="saveApi">Kaydet</button>
       </div>
       <h4>${ic('clock')} Uyku Modu ${rem?`(${rem} dk kaldı)`:''}</h4>
@@ -1542,10 +1575,9 @@ $('#q').oninput=e=>{
   clearTimeout(ytTimer);
   if(!query){ytList=[];renderYT();return;}
   ytTimer=setTimeout(async()=>{
-    $('#list').innerHTML=`<div class="empty"><h3>YouTube’da aranıyor...</h3></div>`;
+    $('#list').innerHTML=`<div class="empty"><h3>YouTube’da aranıyor...</h3><p>Sunucu uykudaysa ilk arama ~50 sn sürebilir.</p></div>`;
     try{
-      const base=(S.apiUrl||'http://localhost:3000').replace(/\/$/,'');
-      const r=await fetch(`${base}/api/search?q=${encodeURIComponent(query)}`);
+      const r=await fetch(`${apiBase()}/api/search?q=${encodeURIComponent(e.target.value.trim())}`);
       if(!r.ok)throw new Error('HTTP '+r.status);
       ytList=await r.json();
       ytList.forEach(s=>byId[s.id]=s);
